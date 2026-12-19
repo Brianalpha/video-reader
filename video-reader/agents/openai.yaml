@@ -1,0 +1,4 @@
+interface:
+  display_name: "视频速读"
+  short_description: "从抖音等视频链接提取字幕、本地转写口播，按需核对画面"
+  default_prompt: "用 $video-reader 读这个视频链接，概括要点并标注关键时间。"

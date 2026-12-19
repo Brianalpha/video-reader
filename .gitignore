@@ -1,0 +1,14 @@
+# Ignore runtime data, private configuration, exports and any new files by default.
+*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/video-reader/
+!/video-reader/SKILL.md
+!/video-reader/LICENSE
+!/video-reader/agents/
+!/video-reader/agents/openai.yaml
+!/video-reader/scripts/
+!/video-reader/scripts/*.py
+!/video-reader/scripts/requirements.txt
+!/video-reader/scripts/setup.ps1
