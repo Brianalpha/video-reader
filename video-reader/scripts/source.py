@@ -13,10 +13,12 @@ def canonical(raw):
     raw = raw.replace(r"\://", "://").replace(r"\&", "&")
     if "://" not in raw and Path(raw).is_file():
         return str(Path(raw).resolve())
-    m = re.search(r'https?://[^\s<>"，。！、）】]+', raw)
-    if not m:
+    links = re.findall(r'https?://[^\s<>"，。！、）】]+', raw)
+    if len(set(links)) > 1:
+        raise ValueError("检测到多个链接，请每次传入一个作品，分条处理")
+    if not links:
         raise ValueError("需要视频网页链接或本地文件")
-    url = m.group().rstrip("),.;'”]")
+    url = links[0].rstrip("),.;'”]")
     p = urlsplit(url)
     if p.hostname == "v.douyin.com":
         short = re.match(r"/([A-Za-z0-9_-]+)/?", p.path)
@@ -25,9 +27,14 @@ def canonical(raw):
     if p.hostname and (
         p.hostname == "douyin.com" or p.hostname.endswith(".douyin.com")
     ):
-        mid = parse_qs(p.query).get("modal_id", [""])[0]
+        ids = set(parse_qs(p.query).get("modal_id", []))
+        if len(ids) > 1:
+            raise ValueError("链接中有多个不同的作品编号")
+        mid = next(iter(ids), "")
         found = re.search(r"/(?:share/)?video/([0-9]{12,24})", p.path)
         if found:
+            if mid and mid != found[1]:
+                raise ValueError("路径与 modal_id 的作品编号冲突，请指定目标作品")
             mid = found[1]
         if re.fullmatch(r"\d{12,24}", mid):
             return "https://www.douyin.com/video/" + mid
@@ -124,6 +131,8 @@ def decode(text, ext=""):
         parts = s.strip().splitlines()
         if out and parts and parts[0].strip() == out[-1][2] and a <= out[-1][1] + 0.2:
             parts.pop(0)
+            if not parts:
+                out[-1][1] = max(out[-1][1], round(b, 2))
         s = " ".join(" ".join(parts).split())
         if s and math.isfinite(b) and b > a >= 0:
             out.append([round(a, 2), round(b, 2), s])
@@ -160,51 +169,71 @@ def usable_subs(rows, duration):
     )
 
 
-def select_subs(groups, headers, duration):
-    for group in groups:
+def lang_code(tag):
+    code = tag.lower().split("-")[0].split("_")[0]
+    return {"cmn": "zh", "zho": "zh", "chi": "zh", "yue": "zh", "eng": "en"}.get(
+        code, code
+    )
 
-        def priority(lang):
-            return next(
-                (
-                    i
-                    for i, l in enumerate(
-                        ("zh-hans", "zh-cn", "zh", "cmn", "yue", "en")
-                    )
-                    if lang.lower().startswith(l)
-                ),
-                10,
-            )
 
-        for lang in sorted(group or {}, key=priority)[:3]:
-            if lang == "live_chat":
+def select_subs(groups, headers, duration, language="auto", info=None):
+    # Unknown runtime cannot establish that an online caption covers the work.
+    if not duration:
+        return []
+    if language == "original" and not (info or {}).get("original_language"):
+        # Automatic translations cannot reliably identify the spoken language.
+        return []
+    candidates = []
+    for index, group in enumerate(groups):
+        for lang in group or {}:
+            code = lang_code(lang)
+            if lang == "live_chat" or (
+                language not in ("auto", "original") and language != code
+            ):
                 continue
-            for sub in sorted(
-                group[lang],
-                key=lambda x: {"json3": 0, "srt": 1, "vtt": 2, "json": 3}.get(
-                    x.get("ext"), 9
-                ),
-            )[:3]:
-                try:
-                    rows = decode(
-                        sub.get("data") or get_bytes([sub["url"]], headers),
-                        sub.get("ext"),
-                    )
-                    if usable_subs(rows, duration):
-                        return rows
-                except (
-                    ValueError,
-                    RuntimeError,
-                    KeyError,
-                    TypeError,
-                    AttributeError,
-                    IndexError,
-                    OSError,
-                ):
-                    continue
+            if (
+                language == "original"
+                and info
+                and info.get("original_language")
+                and code != lang_code(info["original_language"])
+            ):
+                continue
+            priority = 0 if language == "original" else {"zh": 0, "en": 1}.get(code, 2)
+            candidates.append((priority, index, lang))
+    for _, index, lang in sorted(candidates)[:6]:
+        group = groups[index]
+        for sub in sorted(
+            group[lang],
+            key=lambda x: {"json3": 0, "srt": 1, "vtt": 2, "json": 3}.get(
+                x.get("ext"), 9
+            ),
+        )[:3]:
+            try:
+                rows = decode(
+                    sub.get("data") or get_bytes([sub["url"]], headers),
+                    sub.get("ext"),
+                )
+                if usable_subs(rows, duration):
+                    if info is not None:
+                        kind = "自动字幕" if index else "平台字幕"
+                        if "tlang=" in (sub.get("url") or ""):
+                            kind = "自动翻译字幕"
+                        info["caption"] = f"{kind} · {lang}"
+                    return rows
+            except (
+                ValueError,
+                RuntimeError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                IndexError,
+                OSError,
+            ):
+                continue
     return []
 
 
-def douyin(url, visual=False):
+def douyin(url, visual=False, language="auto"):
     from playwright.sync_api import Error as BrowserError
     from playwright.sync_api import sync_playwright
 
@@ -279,14 +308,15 @@ def douyin(url, visual=False):
         "chapters": chapters,
     }
     rows = []
-    if not visual:
+    if not visual and language != "asr":
         group = {}
+        automatic = {}
         for x in d.get("interaction_stickers") or []:
             for i in (x.get("auto_video_caption_info") or {}).get(
                 "auto_captions"
             ) or []:
                 for u in addresses(i.get("url") or {}):
-                    group.setdefault(i.get("language") or "zh", []).append(
+                    automatic.setdefault(i.get("language") or "zh", []).append(
                         {"url": u, "ext": "json"}
                     )
         for i in ((v.get("cla_info") or {}).get("caption_infos") or []) + (
@@ -297,7 +327,7 @@ def douyin(url, visual=False):
                 group.setdefault(
                     i.get("lang") or i.get("LanguageCodeName") or "zh", []
                 ).append({"url": u})
-        rows = select_subs([group], headers, seconds)
+        rows = select_subs([group, automatic], headers, seconds, language, info)
     sounds = [i.get("audio_meta") or {} for i in v.get("bit_rate_audio") or []]
     audio = [
         u
@@ -329,7 +359,7 @@ def resolve(url):
     return url
 
 
-def generic(url, tmp, visual=False):
+def generic(url, tmp, visual=False, language="auto", captions_only=False):
     import yt_dlp
 
     class Quiet:
@@ -369,16 +399,19 @@ def generic(url, tmp, visual=False):
             [i["start_time"], i.get("title", "")] for i in raw.get("chapters") or []
         ],
     }
+    info["original_language"] = raw.get("language") or ""
     rows = (
         []
-        if visual
+        if visual or language == "asr"
         else select_subs(
             [raw.get("subtitles"), raw.get("automatic_captions")],
             raw.get("http_headers", {}),
             dur,
+            language,
+            info,
         )
     )
-    if rows:
+    if rows or captions_only:
         return info, rows, None
     opts.update(
         skip_download=False,

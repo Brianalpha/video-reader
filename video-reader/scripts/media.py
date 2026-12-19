@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -19,7 +20,7 @@ def ffmpeg_path() -> str:
         )
 
 
-def extract_audio(source: Path, target: Path) -> Path:
+def extract_audio(source: Path, target: Path, window=None) -> Path:
     if not source.exists() or source.stat().st_size == 0:
         raise RuntimeError(f"source media is missing or empty: {source}")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -31,9 +32,13 @@ def extract_audio(source: Path, target: Path) -> Path:
         "-protocol_whitelist",
         "file,pipe",
         "-y",
+        *(["-ss", str(window[0])] if window else []),
         "-i",
         str(source),
+        *(["-t", str(window[1] - window[0])] if window else []),
         "-vn",
+        "-af",
+        "aresample=16000:async=1:first_pts=0",
         "-ac",
         "1",
         "-ar",
@@ -42,6 +47,12 @@ def extract_audio(source: Path, target: Path) -> Path:
         "pcm_s16le",
         str(target),
     ]
+    if (
+        window
+        and shutil.disk_usage(target.parent).free
+        < (window[1] - window[0]) * 32000 + 8 * 1024**2
+    ):
+        raise RuntimeError("临时目录剩余空间不足")
     result = subprocess.run(
         command,
         check=False,
@@ -60,8 +71,46 @@ def extract_audio(source: Path, target: Path) -> Path:
     return target
 
 
-def embedded(source: Path):
-    from source import decode
+def embedded(source: Path, info=None, language="auto"):
+    from source import decode, lang_code, usable_subs
+
+    info = info if info is not None else {}
+    probe = subprocess.run(
+        [
+            ffmpeg_path(),
+            "-nostdin",
+            "-hide_banner",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-i",
+            str(source),
+        ],
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    choices = []
+    for line in probe.stderr.decode("utf8", "replace").splitlines():
+        stream = re.search(
+            r"Stream #0:(\d+)(?:\[[^\]]+\])?(?:\(([^)]+)\))?: Subtitle:", line
+        )
+        if not stream:
+            continue
+        tag = stream[2] or "und"
+        code = lang_code(tag)
+        if language not in ("auto", "original") and code != language:
+            continue
+        rank = 0 if language == "original" else {"zh": 0, "en": 1}.get(code, 2)
+        choices.append((rank, "(default)" not in line, int(stream[1]), tag))
+    for _, _, idx, tag in sorted(choices):
+        rows = decode_track(source, idx, decode)
+        if usable_subs(rows, info.get("seconds")):
+            info["caption"] = f"内嵌字幕 · {tag}"
+            return rows
+    return []
+
+
+def decode_track(source, idx, decode):
 
     try:
         result = subprocess.run(
@@ -75,7 +124,7 @@ def embedded(source: Path):
                 "-i",
                 str(source),
                 "-map",
-                "0:s:0",
+                f"0:{idx}",
                 "-f",
                 "srt",
                 "-",

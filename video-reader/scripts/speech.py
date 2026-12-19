@@ -39,7 +39,7 @@ def prepare():
                 ) as r:
                     r.raise_for_status()
                     h = hashlib.sha256()
-                    with tempfile.NamedTemporaryFile(dir=home, delete=False) as f:
+                    with tempfile.NamedTemporaryFile(delete=False) as f:
                         tmp = Path(f.name)
                         for block in r.iter_content(262144):
                             h.update(block)
@@ -57,8 +57,7 @@ def prepare():
     return home
 
 
-def transcribe(path, window=None, quick=False, on_row=None, timing=None):
-    import numpy as np
+def models():
     import sherpa_onnx as so
 
     home = prepare()
@@ -79,6 +78,15 @@ def transcribe(path, window=None, quick=False, on_row=None, timing=None):
         use_itn=True,
     )
 
+    return vad, rec
+
+
+def transcribe(
+    path, window=None, quick=False, on_row=None, timing=None, *, origin=0, engines=None
+):
+    import numpy as np
+
+    vad, rec = engines or models()
     result = []
     with wave.open(str(path), "rb") as audio:
         total = audio.getnframes() / 16000
@@ -114,7 +122,7 @@ def transcribe(path, window=None, quick=False, on_row=None, timing=None):
                 smooth = np.convolve(power, np.ones(5), mode="same")
                 cut = (400 + int(np.argmin(smooth[400:700]))) * 320 + 160
             data = x[:cut]
-            start = offset / 16000
+            start = origin + offset / 16000
             offset += cut
             if len(data) < 1600 or np.max(np.abs(data)) < 0.002:
                 continue
@@ -129,7 +137,9 @@ def transcribe(path, window=None, quick=False, on_row=None, timing=None):
             rec.decode_stream(st)
             line = re.sub(r"<\|.*?\|>", "", st.result.text).strip()
             if line:
-                result.append([round(start, 2), round(offset / 16000, 2), line])
+                result.append(
+                    [round(start, 2), round(origin + offset / 16000, 2), line]
+                )
                 if timing is not None:
                     # ASR time is relative to the segment including 100 ms of left padding.
                     words = st.result.tokens
@@ -150,7 +160,11 @@ def transcribe(path, window=None, quick=False, on_row=None, timing=None):
                                     pos,
                                     cursor,
                                     round(
-                                        min(offset / 16000, start + max(0, t - 0.1)), 3
+                                        min(
+                                            origin + offset / 16000,
+                                            start + max(0, t - 0.1),
+                                        ),
+                                        3,
                                     ),
                                 ]
                             )

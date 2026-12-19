@@ -56,8 +56,9 @@ class Test(unittest.TestCase):
         self.assertEqual(f.read_bytes(), b"untouched")
 
     def test_cleanup_expired(self):
-        job = read.JOBS / "job-old"
+        job = read.JOBS / "job-old12345"
         job.mkdir()
+        (job / ".owner").write_bytes(read.job_signature(job))
         (job / "test").write_text("temp")
         other = read.JOBS / "user"
         other.mkdir()
@@ -425,6 +426,341 @@ class Test(unittest.TestCase):
         ):
             storage.atomic(p, b"test")
         self.assertEqual(list(read.CACHE.iterdir()), [])
+
+    def test_job_cleanup_requires_ownership(self):
+        for name in ("job-personal", "job-12345678", "job-abcdefgh"):
+            folder = read.JOBS / name
+            folder.mkdir()
+            (folder / "notes").write_text("mine")
+            if name.endswith("h"):
+                (folder / ".owner").write_bytes(b"video-reader/job/v1/job-12345678")
+            os.utime(folder, (1, 1))
+            read.sweep(True)
+            self.assertEqual((folder / "notes").read_text(), "mine")
+
+    def test_export_protection(self):
+        from contextlib import redirect_stderr
+
+        with redirect_stderr(io.StringIO()):
+            for flag, dest in [("--export", read.CACHE), ("--frames", read.JOBS)]:
+                with self.assertRaises(SystemExit):
+                    self.cli("https://example.org/demo", flag, str(dest / "output"))
+
+    def test_refresh_after_decode_failure_keeps_prior_generation(self):
+        import storage
+
+        url = "https://example.org/demo"
+        key = read.key(url)
+        key.write_bytes(b"old")
+        key.with_suffix(".video").write_bytes(b"old video")
+
+        def get(url, tmp, visual):
+            path = tmp / "new.mp4"
+            path.write_bytes(b"new")
+            return {"seconds": 12, "chapters": []}, [], path
+
+        with (
+            patch.object(read, "generic", get),
+            patch.object(storage, "probe", return_value=("video", 12)),
+            patch.object(read, "review", side_effect=RuntimeError("decode")),
+            self.assertRaisesRegex(RuntimeError, "decode"),
+        ):
+            self.cli(url, "--refresh", "--review", "layout", "--at", "2")
+        self.assertEqual(key.read_bytes(), b"old")
+        self.assertEqual(key.with_suffix(".video").read_bytes(), b"old video")
+        self.assertEqual(list(read.JOBS.iterdir()), [])
+
+    def test_window_ignores_neighboring_tokens(self):
+        from timeline import gaps, window_rows
+
+        doc = {
+            "method": "本地语音转写",
+            "info": {"seconds": 138},
+            "rows": [[110, 124.05, "成片。"], [124.05, 138, "我实际演示"]],
+            "timing": {
+                "110": [[0, 2, 123.1], [2, 3, 124.05]],
+                "124.05": [[0, 1, 131.93], [1, 3, 132.16], [3, 5, 133.37]],
+            },
+        }
+        self.assertEqual(window_rows(doc, 124, 126), [])
+        self.assertEqual(window_rows(doc, 132, 133)[0][2], "实际")
+        self.assertIn([123.55, 131.93], gaps(doc))
+
+    def test_wav_seeks_and_delayed_track(self):
+        import subprocess
+        import wave
+
+        import numpy as np
+
+        import media
+
+        target = self.root / "late.mkv"
+        subprocess.run(
+            [
+                media.ffmpeg_path(),
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=128x96:r=4:d=5",
+                "-itsoffset",
+                "3",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=500:duration=2",
+                "-c:v",
+                "ffv1",
+                "-c:a",
+                "pcm_s16le",
+                str(target),
+            ],
+            check=True,
+            timeout=15,
+        )
+        for period, expected in [((0, 2), None), ((2, 4), 1)]:
+            path = media.extract_audio(target, self.root / "window.wav", period)
+            with wave.open(str(path)) as wav:
+                data = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+            self.assertEqual(len(data), 32000)
+            hits = np.flatnonzero(np.abs(data) > 200)
+            if expected is None:
+                self.assertEqual(len(hits), 0)
+            else:
+                self.assertAlmostEqual(hits[0] / 16000, expected, delta=0.03)
+
+    def test_long_chunks_and_preview(self):
+        from timeline import intervals
+
+        self.assertEqual(
+            intervals(1926, None, False), [(0, 900), (900, 1800), (1800, 1926)]
+        )
+        self.assertEqual(intervals(1926, (1300, 1303), False), [(1300, 1303)])
+        self.assertEqual(len(intervals(1926, None, True)), 12)
+
+    def test_mixed_content_keeps_screen_text_separate(self):
+        f = self.root / "mixed.mp4"
+        f.write_bytes(b"test")
+        with (
+            patch.object(read, "probe", return_value=("both", 70)),
+            patch.object(read, "embedded", return_value=[]),
+            patch.object(read, "extract_audio", return_value=f),
+            patch.object(read, "transcribe", return_value=(70, [[0, 6, "先演示"]])),
+            patch.object(
+                read, "gap_scan", return_value=([[26, 26.5, "timeline.xml"]], [26])
+            ) as scanner,
+        ):
+            for _ in range(2):
+                output = self.cli(str(f))
+                self.assertIn("画面 OCR 26", output)
+                self.assertIn("timeline.xml", output)
+            scanner.assert_called_once()
+            self.assertEqual(
+                read.load_transcript(read.key(str(f)))["rows"], [[0, 6, "先演示"]]
+            )
+            self.assertIn("timeline.xml", self.cli(str(f), "--find", "xml"))
+
+    def test_silent_scan_is_cached_separately_from_speech(self):
+        f = self.root / "silent.mp4"
+        f.write_bytes(b"test")
+        with (
+            patch.object(read, "probe", return_value=("video", 12)),
+            patch.object(read, "embedded", return_value=[]),
+            patch.object(read, "scan", return_value=([[3, 4, "演示"]], [])) as scanner,
+        ):
+            self.assertIn("抽样 OCR", self.cli(str(f)))
+            self.assertIn("文本缓存", self.cli(str(f)))
+            with self.assertRaisesRegex(ValueError, "没有口播"):
+                self.cli(str(f), "--phrase", "演示")
+            scanner.assert_called_once()
+            self.cli(str(f), "--no-cache")
+            self.assertEqual(scanner.call_count, 2)
+
+    def test_ocr_preserves_numeric_change_and_cache(self):
+        import numpy as np
+
+        import visual
+
+        path = self.root / "stats.mp4"
+        path.write_bytes(b"demo")
+        base = read.key(str(path))
+        with (
+            patch.object(
+                visual,
+                "frame",
+                side_effect=[np.full((64, 80, 3), c, dtype=np.uint8) for c in (0, 255)],
+            ),
+            patch("rapidocr_onnxruntime.RapidOCR") as ocr,
+        ):
+            ocr.return_value.side_effect = [
+                ([(None, "营业收入同比增长率 " + c, 0.99)], None)
+                for c in ("10%", "19%")
+            ]
+            for _ in range(2):
+                rows, _ = visual.scan(path, [1, 2], "full", base=base)
+                self.assertEqual(len(rows), 2)
+                self.assertIn("19%", rows[-1][-1])
+            self.assertEqual(ocr.return_value.call_count, 2)
+        read.sweep(True)
+        self.assertEqual(list(read.CACHE.iterdir()), [])
+
+    def test_ocr_confidence_is_not_relevance(self):
+        import numpy as np
+
+        import visual
+
+        p = self.root / "test.mp4"
+        p.write_bytes(b"test")
+        with (
+            patch.object(
+                visual, "frame", return_value=np.zeros((64, 64, 3), dtype=np.uint8)
+            ),
+            patch("rapidocr_onnxruntime.RapidOCR") as engine,
+        ):
+            engine.return_value.return_value = ([(None, "关注我学习更多", 0.99)], None)
+            rows, files = visual.review(
+                p, [1], "auto", read.key(str(p)), phrase="输入命令"
+            )
+            self.assertIn("关联弱", rows[0][2])
+            self.assertTrue(files)
+
+    def test_technical_search(self):
+        import visual
+
+        doc = {
+            "rows": [
+                [0, 3, "C 语言，C#， C++"],
+                [3, 6, "VS Code -v"],
+                [6, 9, "35 和 3.5"],
+                [9, 12, "help --help"],
+            ]
+        }
+        hits = [
+            visual.locate(doc, p)
+            for p in ("C", "C#", "C++", "-v", "35", "3.5", "--help")
+        ]
+        self.assertTrue(all(len(h) == 1 for h in hits))
+        self.assertEqual(len({h[0][0] for h in hits}), 7)
+
+    def test_short_flash(self):
+        import subprocess
+
+        import media
+        import visual
+
+        path = self.root / "flash.mkv"
+        subprocess.run(
+            [
+                media.ffmpeg_path(),
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=160x120:d=6:r=25",
+                "-vf",
+                "drawbox=x=20:y=15:w=100:h=60:color=white:t=fill:enable='between(t,3.28,3.72)'",
+                "-c:v",
+                "ffv1",
+                str(path),
+            ],
+            check=True,
+            timeout=15,
+        )
+        found = visual.shortlist(path, 3, 6, "layout")
+        self.assertTrue(3.28 <= found[0][1] <= 3.72)
+
+    def test_url_ambiguity(self):
+        for urls in (
+            "https://v.douyin.com/A/ https://v.douyin.com/B/",
+            "https://www.douyin.com/video/11111111111111?modal_id=22222222222222",
+        ):
+            with self.assertRaises(ValueError):
+                source.canonical(urls)
+
+    def test_languages_and_unknown_duration(self):
+        def sub(text):
+            return [
+                {"data": f"1\n00:00:00,000 --> 00:00:06,000\n{text}\n", "ext": "srt"}
+            ]
+
+        groups = [{"en": sub("English content")}, {"zh": sub("中文字幕")}]
+        info = {"original_language": "en"}
+        self.assertEqual(source.select_subs(groups, {}, 0), [])
+        self.assertEqual(source.select_subs(groups, {}, 6, info=info)[0][2], "中文字幕")
+        self.assertIn("自动字幕", info["caption"])
+        self.assertIn(
+            "English", source.select_subs(groups, {}, 6, "original", info)[0][2]
+        )
+
+    def test_visual_first_does_not_skip_platform_subtitles(self):
+        import storage
+
+        url = "https://example.org/course"
+        base = read.key(url)
+        info = {"title": "字幕", "seconds": 8, "chapters": []}
+        staged = self.root / "video.mp4"
+        staged.write_bytes(b"media")
+        with patch.object(storage, "tracks", return_value="both"):
+            storage.store_media(base, staged, info)
+        with patch.object(
+            read, "generic", return_value=(info, [[0, 8, "平台课程字幕"]], None)
+        ) as fetch:
+            self.assertIn("平台课程字幕", self.cli(url))
+            self.assertTrue(fetch.call_args.kwargs["captions_only"])
+            self.assertIn("文本缓存", self.cli(url))
+            fetch.assert_called_once()
+
+    def test_language_caches_are_independent(self):
+        p = self.root / "sample.mp4"
+        p.write_bytes(b"test")
+        for lang, text in [("zh", "这是中文"), ("en", "hello world")]:
+            p.with_suffix(f".{lang}.srt").write_text(
+                "1\n00:00:00,000 --> 00:00:06,000\n" + text, encoding="utf8"
+            )
+        with patch.object(read, "probe", return_value=("both", 6)):
+            self.assertIn("这是中文", self.cli(str(p)))
+            self.assertIn("hello world", self.cli(str(p), "--language", "en"))
+            self.assertIn("文本缓存", self.cli(str(p)))
+            self.assertIn("文本缓存", self.cli(str(p), "--language", "en"))
+        read.sweep(True)
+        self.assertEqual(list(read.CACHE.iterdir()), [])
+
+    def test_supplement_failure_does_not_lose_transcript(self):
+        f = self.root / "mixed.mp4"
+        f.write_bytes(b"test")
+        with (
+            patch.object(read, "probe", return_value=("both", 40)),
+            patch.object(read, "embedded", return_value=[]),
+            patch.object(read, "extract_audio", return_value=f),
+            patch.object(
+                read, "transcribe", return_value=(40, [[0, 5, "这是一段讲解"]])
+            ),
+            patch.object(read, "gap_scan", side_effect=RuntimeError("failed")),
+        ):
+            out = self.cli(str(f))
+            self.assertIn("这是一段讲解", out)
+            self.assertIn("空档画面未能核对", out)
+            self.assertIn("文本缓存", self.cli(str(f)))
+
+    def test_refresh_publish_rollback(self):
+        import storage
+
+        base = read.key("https://example.org/watch")
+        base.write_bytes(b"previous")
+        new = self.root / base.name
+        new.write_bytes(b"fresh")
+        original = Path.replace
+
+        def fail(path, target):
+            if path == new:
+                raise PermissionError("busy")
+            return original(path, target)
+
+        with patch.object(Path, "replace", fail), self.assertRaises(PermissionError):
+            storage.publish(new, base)
+        self.assertEqual(base.read_bytes(), b"previous")
 
     def test_runtime_on_data_drive(self):
         import settings

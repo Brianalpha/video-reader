@@ -1,7 +1,9 @@
 """On-demand OCR and sparse visual evidence."""
 
 import difflib
+import re
 import subprocess
+import unicodedata
 
 from media import ffmpeg_path
 
@@ -38,53 +40,78 @@ def frame(path, t):
         return cv2.imdecode(np.frombuffer(p.stdout, np.uint8), cv2.IMREAD_COLOR)
 
 
-def scan(path, times, mode, out=None):
+def scan(path, times, mode, out=None, base=None):
     import cv2
 
-    if mode != "off":
-        from rapidocr_onnxruntime import RapidOCR
+    from storage import load, save
 
-        engine = RapidOCR(intra_op_num_threads=3, inter_op_num_threads=1)
-    prev = None
+    engine = None
+    source_time = path.stat().st_mtime_ns if base else None
     rows = []
     files = []
     last = []
+    previous = None
     for t in times:
-        im = frame(path, t)
-        if im is None:
-            continue
-        if out:
-            out.mkdir(parents=True, exist_ok=True)
-            dest = out / f"frame-{t:.2f}.jpg"
-            with dest.open("xb") as f:
-                f.write(cv2.imencode(".jpg", im)[1].tobytes())
-            files.append(str(dest.resolve()))
-        if mode == "off":
-            continue
-        if mode == "bottom":
-            im = im[int(im.shape[0] * 0.65) :]
-        gray = cv2.resize(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY), (160, 64))
-        if prev is not None and cv2.absdiff(prev, gray).mean() < 1.5:
-            continue
-        prev = gray
-        found, _ = engine(im, use_cls=False)
-        lines = [
-            s.strip()
-            for box, s, score in found or []
-            if float(score) >= 0.65 and len(s.strip()) > 1
-        ]
-        changed = [
-            s
-            for s in lines
-            if not any(difflib.SequenceMatcher(None, s, l).ratio() > 0.87 for l in last)
-        ]
+        cache = (
+            base.with_suffix(f".scan-{mode}-{round(1000 * t)}.ocr")
+            if base and mode != "off"
+            else None
+        )
+        result = load(cache) if cache else None
+        lines = (
+            result.get("lines")
+            if result and result.get("source") == source_time
+            else None
+        )
+        if lines is None or out:
+            im = frame(path, t)
+            if im is None:
+                continue
+            if out:
+                out.mkdir(parents=True, exist_ok=True)
+                dest = out / f"frame-{t:.2f}.jpg"
+                with dest.open("xb") as f:
+                    f.write(cv2.imencode(".jpg", im)[1].tobytes())
+                files.append(str(dest.resolve()))
+            if mode == "off":
+                continue
+            if lines is None:
+                if mode == "bottom":
+                    im = im[int(im.shape[0] * 0.65) :]
+                gray = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+                if (
+                    previous is not None
+                    and gray.shape == previous.shape
+                    and cv2.norm(previous, gray, cv2.NORM_INF) < 3
+                ):
+                    lines = last
+                else:
+                    if engine is None:
+                        from rapidocr_onnxruntime import RapidOCR
+
+                        engine = RapidOCR(
+                            intra_op_num_threads=3, inter_op_num_threads=1
+                        )
+                    found, _ = engine(im, use_cls=False)
+                    lines = [
+                        s.strip()
+                        for box, s, score in found or []
+                        if float(score) >= 0.65 and s.strip()
+                    ]
+                previous = gray
+                if cache:
+                    save(cache, {"source": source_time, "lines": lines})
+            else:
+                previous = None
+        else:
+            previous = None
+        # A single character can invert a result or change a command.
+        changed = [s for s in lines if s not in last]
         if changed:
             rows.append([t, t + 0.5, " ".join(changed)[:520]])
         last = lines
     return rows, files
 
-
-import re
 
 PATTERNS = [
     (
@@ -124,30 +151,91 @@ def cues(rows, timing=None):
 
 
 def locate(doc, phrase):
-    # Ignore punctuation and spaces, retaining the original character offsets.
+    # Preserve operators, decimal points and option prefixes. Prefer verbatim hits.
     chars = []
-    needle = "".join(c.lower() for c in phrase if c.isalnum())
-    if not needle:
-        raise ValueError("请提供一小段转写中的原话")
+    mapping = []
     for row in doc["rows"]:
+        if chars:
+            chars.append(" ")
+            mapping.append((row, 0))
         for i, c in enumerate(row[2]):
-            if c.isalnum():
-                chars.append((c.lower(), row, i))
-    matches = []
-    for m in re.finditer(re.escape(needle), "".join(c for c, _, _ in chars)):
-        _, left, i = chars[m.start()]
-        _, right, j = chars[m.end() - 1]
-        if right[0] - left[1] > 4:
-            continue
-        a, how = anchor(left, i, i + 1, doc.get("timing"))
-        b, how2 = anchor(right, j, j + 1, doc.get("timing"))
-        matches.append((round((a + b) / 2, 3), how if how == how2 else "段内估算"))
-    if not matches:
-        raise ValueError("未匹配，请选用转写原文中的连续短语，或用 --around 指定秒数")
-    return matches
+            for ch in unicodedata.normalize("NFKC", c).casefold():
+                chars.append(ch)
+                mapping.append((row, i))
+    text = "".join(chars)
+    needle = unicodedata.normalize("NFKC", phrase).casefold().strip()
+    if not needle or not any(c.isalnum() for c in needle):
+        raise ValueError("请提供一小段转写中的原话")
+    left_guard = r"(?<![a-z0-9_+#.-])" if needle[0].isascii() else ""
+    right_guard = r"(?![a-z0-9_+#]|\.\d)" if needle[-1].isascii() else ""
+    patterns = [
+        re.escape(needle),
+        r"[\s,、]*".join(re.escape(c) for c in needle if not c.isspace()),
+    ]
+    for pattern in patterns:
+        hits = []
+        for m in re.finditer(left_guard + pattern + right_guard, text):
+            left, i = mapping[m.start()]
+            right, j = mapping[m.end() - 1]
+            if right[0] - left[1] > 4:
+                continue
+            a, how = anchor(left, i, i + 1, doc.get("timing"))
+            b, how2 = anchor(right, j, j + 1, doc.get("timing"))
+            hits.append((round((a + b) / 2, 3), how if how == how2 else "段内估算"))
+        if hits:
+            return hits
+    raise ValueError("未匹配，请选用转写原文中的连续短语，或用 --around 指定秒数")
 
 
-def shortlist(path, center, duration, mode):
+def gap_scan(path, targets, base=None):
+    """Rank low-resolution changes locally. At most six full OCR reads."""
+    import cv2
+    import numpy as np
+
+    cap = cv2.VideoCapture(str(path))
+    groups = []
+    try:
+        for a, b in targets:
+            samples = []
+            for t in np.linspace(a + 0.35, b - 0.35, min(24, max(4, int((b - a) / 2)))):
+                if not cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000):
+                    continue
+                ok, im = cap.read()
+                if not ok:
+                    continue
+                small = cv2.resize(im, (192, 108), interpolation=cv2.INTER_AREA)
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                if gray.std() < 5:
+                    continue
+                edges = cv2.Canny(gray, 60, 150)
+                density = float(edges.mean())
+                samples.append((round(float(t), 3), density, gray))
+            keep = []
+            # Prefer detailed screens, then visually distinct moments.
+            # Choose across time, not six neighboring frames of the busiest screen.
+            bins = {}
+            for sample in sorted(samples, key=lambda r: -r[1]):
+                bins.setdefault(int((sample[0] - a) * 6 / (b - a)), sample)
+            ordered = sorted(bins.values(), key=lambda r: -r[1])
+            for t, score, gray in ordered:
+                if all(
+                    abs(t - k) > 1.5 and cv2.absdiff(gray, g).mean() > 4
+                    for k, _, g in keep
+                ):
+                    keep.append((t, score, gray))
+                if len(keep) >= 6:
+                    break
+            groups.append(keep)
+    finally:
+        cap.release()
+    times = [group[j][0] for j in range(6) for group in groups if j < len(group)][:6]
+    if not times:
+        return [], [round((a + b) / 2, 2) for a, b in targets[:3]]
+    rows, _ = scan(path, sorted(times), "full", base=base)
+    return rows, times[:3]
+
+
+def shortlist(path, center, duration, mode, dense=False):
     """Decode one neighborhood. Keep actual frame times and reject fades and duplicates."""
     import cv2
     import numpy as np
@@ -159,7 +247,15 @@ def shortlist(path, center, duration, mode):
     try:
         last = max(0, duration - 0.06) if duration else center + 2
         times = sorted({min(last, max(0, center + i)) for i in (-2, -1, 0, 1, 2)})
-        for t in times:
+
+        def schedule():
+            yield from times
+            if dense or not candidates or max(x[4] for x in candidates) < 0.2:
+                # Second pass only for a failed coarse search or explicit fine review.
+                extra = {min(last, max(0, center + i / 4)) for i in range(-7, 8)}
+                yield from sorted(extra - set(times))
+
+        for t in schedule():
             image = None
             if cap.isOpened() and cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000):
                 ok, image = cap.read()
@@ -192,6 +288,7 @@ def shortlist(path, center, duration, mode):
         cap.release()
     if not candidates:
         raise RuntimeError("附近没有可读取的帧")
+    candidates.sort(key=lambda x: x[1])
     best = max(item[4] for item in candidates)
     if mode == "motion":
         # A hard cut often changes a large fraction of the colour histogram.
@@ -237,6 +334,8 @@ def shortlist(path, center, duration, mode):
 
         if not any(similar(k) for k in kept):
             kept.append(row)
+    if not kept:
+        kept = [max(candidates, key=lambda x: x[0])]
     if mode == "motion":
         ordered = sorted(kept, key=lambda item: item[1])
         if len(ordered) > 3:
@@ -248,11 +347,20 @@ def shortlist(path, center, duration, mode):
         return ordered
     if mode == "layout":
         return kept[:1]
-    return kept
+    return kept[:5]
 
 
 def review(
-    path, times, mode, base, refresh=False, *, search=False, duration=0, phrase=""
+    path,
+    times,
+    mode,
+    base,
+    refresh=False,
+    *,
+    search=False,
+    duration=0,
+    phrase="",
+    dense=False,
 ):
     import cv2
 
@@ -320,12 +428,12 @@ def review(
         return result, jpg
 
     def normalize(s):
-        return re.sub(r"[\W_]+", "", s.casefold())
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", s).casefold())
 
     seen = set()
     for center in dict.fromkeys(times):
         samples = (
-            shortlist(path, center, duration, mode)
+            shortlist(path, center, duration, mode, dense)
             if search
             else [(1, center, None, None, 1)]
         )
@@ -351,6 +459,8 @@ def review(
                 + min(1, len(text) / 6) * 0.15
                 + relevance * 0.65
             )
+            if phrase and text and relevance < 0.5 and not result["reason"]:
+                result = dict(result, reason="文字与定位短语关联弱")
             choices.append((rank, t, result, jpg))
         if not choices:
             raise RuntimeError(f"无法提取 {center:g} 秒的画面")

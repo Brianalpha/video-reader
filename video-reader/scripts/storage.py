@@ -13,7 +13,7 @@ from media import ffmpeg_path
 from settings import LIMIT, TTL
 
 OWNED = re.compile(
-    r"(?:[a-f0-9]{64}\.(?:json|alias|used|(?:audio|video|both)(?:\.info)?|(?:layout|text|auto|motion|direct)-\d+\.(?:jpg|ocr))|tmp[\w-]+\.part)"
+    r"(?:[a-f0-9]{64}\.(?:(?:(?:zh|en|original|asr)\.)?json|alias|used|scan-(?:bottom|full)-\d+\.ocr|(?:audio|video|both)(?:\.info)?|(?:layout|text|auto|motion|direct)-\d+\.(?:jpg|ocr))|tmp[\w-]+\.part)"
 )
 
 
@@ -228,7 +228,7 @@ def tracks(path, info):
     expected = info.get("seconds") or 0
     if seconds and expected and seconds + max(1, 0.03 * expected) < expected:
         raise RuntimeError("媒体短于标称时长，可能只获取了预览片段，未写入缓存")
-    if not expected:
+    if seconds > expected or not expected:
         info["seconds"] = seconds
     return kind
 
@@ -246,13 +246,38 @@ def store_media(base, path, info):
     return target, kind
 
 
-def invalidate(base, keep=()):
-    """Caller holds this item's lease. Never invalidate a different item's data."""
-    for path in base.parent.glob(base.stem + ".*"):
-        if path.suffix in (".alias", ".used") or path in keep:
-            continue
-        if OWNED.fullmatch(path.name) and not path.is_symlink() and path.is_file():
-            path.unlink(missing_ok=True)
+def publish(staged, base):
+    """Swap this item's files under its lease. Roll back a failed replacement."""
+
+    def artifacts(key):
+        return [
+            p
+            for p in key.parent.glob(key.stem + ".*")
+            if OWNED.fullmatch(p.name)
+            and p.suffix not in (".alias", ".used")
+            and p.is_file()
+            and not p.is_symlink()
+        ]
+
+    new = artifacts(staged)
+    if not new:
+        raise RuntimeError("没有可提交的刷新结果")
+    previous = staged.parent / "previous"
+    previous.mkdir()
+    moved = []
+    try:
+        for src in artifacts(base):
+            dst = previous / src.name
+            src.replace(dst)
+            moved.append((src, dst))
+        for src in new:
+            dst = base.parent / src.name
+            src.replace(dst)
+            moved.append((src, dst))
+    except OSError:
+        for src, dst in reversed(moved):
+            dst.replace(src)
+        raise
 
 
 def pick(base, visual):
