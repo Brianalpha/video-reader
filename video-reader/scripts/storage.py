@@ -13,7 +13,7 @@ from media import ffmpeg_path
 from settings import LIMIT, TTL
 
 OWNED = re.compile(
-    r"(?:[a-f0-9]{64}\.(?:(?:(?:zh|en|original|asr)\.)?json|alias|used|scan-(?:bottom|full)-\d+\.ocr|(?:audio|video|both)(?:\.info)?|(?:layout|text|auto|motion|direct)-\d+\.(?:jpg|ocr))|tmp[\w-]+\.part)"
+    r"(?:[a-f0-9]{64}\.(?:(?:(?:zh|en|original|asr)\.)?json|alias|used|scenes|(?:direct|auto|text)-\d+\.vision|scan-(?:bottom|full)-\d+\.ocr|(?:audio|video|both)(?:\.info)?|(?:layout|text|auto|motion|direct)-\d+\.(?:jpg|ocr))|tmp[\w-]+\.part)"
 )
 
 

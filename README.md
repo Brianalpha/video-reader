@@ -42,6 +42,29 @@ $video = 'D:\Videos\demo.mp4'
 
 如果输出标有“需看原帧”，用宿主的图片工具打开返回的图片（Codex 用 `view_image`，OpenCode 用支持图片的 `read`）。画面与口播可能不同步，必要时核对相邻时刻。更多选项见 [SKILL.md](video-reader/SKILL.md) 或运行 `& $py -B -X utf8 $read --help`。
 
+## 全片画面变化和多模态时间线
+
+纯口播继续用 `--stream`。教程、幻灯片和无声演示需要从全片寻找画面线索时，用 `--timeline`。已知秒数时可直接用 `--review`。下面沿用上文变量。
+
+~~~powershell
+& $py -B -X utf8 $read $video --timeline
+& $py -B -X utf8 $read $video --timeline --part 2 80
+& $py -B -X utf8 $read $video --review layout --at 9 13
+& $py -B -X utf8 $read $video --ocr full --at 9 13
+~~~
+
+首次请求时间线时，脚本复用或生成完整文本，并用 FFmpeg 每秒采样两张 160×96 的画面。比较相邻样本的全图和分块颜色差异，标出局部或大范围变化。扫描可能需要下载视频和解码全片。运动、字幕也会触发检测，短暂或细小的变化可能漏掉。时间线按时间合并章节、字幕或口播、变化、已缓存的 OCR 和视觉描述，每页默认 80 条。扫描不逐帧调用模型。
+
+用 Agent 的视觉工具实际看过 `--review` 输出的图片后，可按帧写入观察结果。将下例的路径、来源和描述替换为实际值。
+
+~~~powershell
+& $py -B -X utf8 $read $video --remember-frame '原帧绝对路径' --agent 'Codex' --note '深蓝背景，中间有黄色三角形。'
+& $py -B -X utf8 $read $video --timeline --find '三角形'
+& $py -B -X utf8 $read $video --timeline --window 8 15
+~~~
+
+时间线的关键词匹配和时间窗口只过滤展示。首次查询仍扫描全片。其他 Agent 可以复用同一作品的观察结果。每张缓存图片保留一条最新描述（最多 600 字），读取时检查原帧有效期和 SHA-256。描述有误时可看图后重新写入。精确数值和命令仍应复核原图。索引和描述受原缓存的过期、容量、刷新和清理规则约束，不与 `--no-cache` 同用。
+
 ## 如何回答用户
 
 - **只发链接**时，简述主题和要点，给出关键时间。用户追问具体内容时，直接回答该问题。

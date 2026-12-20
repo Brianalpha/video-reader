@@ -374,6 +374,8 @@ class Test(unittest.TestCase):
             base.with_suffix(".video"),
             base.with_suffix(".direct-1000.jpg"),
             base.with_suffix(".direct-1000.ocr"),
+            base.with_suffix(".direct-1000.vision"),
+            base.with_suffix(".scenes"),
         ]
         for file in [*old, other]:
             file.write_bytes(b"old")
@@ -761,6 +763,142 @@ class Test(unittest.TestCase):
         with patch.object(Path, "replace", fail), self.assertRaises(PermissionError):
             storage.publish(new, base)
         self.assertEqual(base.read_bytes(), b"previous")
+
+    def test_full_scan_detects_changes_during_speech(self):
+        import subprocess
+
+        import numpy as np
+
+        from media import ffmpeg_path
+
+        f = self.root / "slides.mkv"
+        frames = np.zeros((10, 96, 160, 3), dtype=np.uint8)
+        frames[3:6, 12:26, 10:25, 0] = 255
+        frames[6:, :, :, 1] = 255
+        subprocess.run(
+            [
+                ffmpeg_path(),
+                "-v",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                "160x96",
+                "-r",
+                "2",
+                "-i",
+                "-",
+                "-c:v",
+                "ffv1",
+                str(f),
+            ],
+            input=frames.tobytes(),
+            check=True,
+        )
+        f.with_suffix(".vtt").write_text(
+            "WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n连续讲述\n", encoding="utf8"
+        )
+        with patch("storyboard.detect", side_effect=AssertionError()):
+            self.assertIn("连续讲述", self.cli(str(f), "--stream"))
+        output = self.cli(str(f), "--timeline")
+        self.assertIn("1.500s] [画面变化] 局部变化", output)
+        self.assertIn("3.000s] [画面变化] 大范围变化", output)
+        self.assertEqual(output.count("[画面变化]"), 3)
+        with patch.object(read, "acquire", side_effect=AssertionError()):
+            result = self.cli(str(f), "--timeline", "--window", "1", "2")
+            self.assertIn("扫描缓存", result)
+            self.assertIn("连续讲述", result)
+            self.assertNotIn("大范围变化", result)
+            self.assertIn(
+                "第 2/2 页", self.cli(str(f), "--timeline", "--part", "2", "2")
+            )
+
+    def test_frame_notes_and_ocr_are_scoped_and_invalidated(self):
+        import storyboard
+
+        f = self.root / "demo.mp4"
+        f.write_bytes(b"source")
+        base = read.key(str(f))
+        frame = base.with_suffix(".direct-1200.jpg")
+        frame.write_bytes(b"first")
+        read.save(frame.with_suffix(".ocr"), {"text": ""})
+        read.save(
+            base.with_suffix(".scan-full-1000.ocr"),
+            {"source": f.stat().st_mtime_ns, "lines": ["ABC"]},
+        )
+        read.save(
+            base,
+            {
+                "method": "本地语音转写",
+                "info": {"seconds": 3, "chapters": [], "title": "demo"},
+                "rows": [[0, 3, "完整口播"]],
+            },
+        )
+        note = [
+            "--remember-frame",
+            str(frame),
+            "--agent",
+            "Codex",
+            "--note",
+            "右侧绿色三角形",
+        ]
+        self.cli(str(f), *note)
+        other = self.root / "other.mp4"
+        other.write_bytes(b"other")
+        with self.assertRaises(ValueError):
+            self.cli(str(other), *note)
+        with patch.object(
+            storyboard, "detect", return_value={"samples": 6, "events": [[0, "开始"]]}
+        ):
+            output = self.cli(str(f), "--timeline")
+        self.assertIn("[画面 OCR] ABC", output)
+        self.assertIn("视觉描述·Codex", output)
+        self.assertIn("三角形", self.cli(str(f), "--timeline", "--find", "三角"))
+        self.assertNotIn("三角形", self.cli(str(f), "--stream"))
+        frame.write_bytes(b"changed")
+        self.assertNotIn("三角形", self.cli(str(f), "--timeline"))
+        self.cli("--purge")
+        self.assertEqual(list(read.CACHE.iterdir()), [])
+
+    def test_timeline_failed_refresh_keeps_index_and_transcript(self):
+        f = self.root / "bad.mp4"
+        f.write_bytes(b"invalid")
+        f.with_suffix(".vtt").write_text(
+            "WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n新字幕\n", encoding="utf8"
+        )
+        base = read.key(str(f))
+        index = base.with_suffix(".scenes")
+        index.write_bytes(b"old")
+        base.write_bytes(b"old text")
+        with self.assertRaises(RuntimeError):
+            self.cli(str(f), "--timeline", "--refresh")
+        self.assertEqual(index.read_bytes(), b"old")
+        self.assertEqual(base.read_bytes(), b"old text")
+
+    def test_timeline_evicted_media_does_not_redownload(self):
+        url = "https://example.org/clip"
+        base = read.key(url)
+        read.save(
+            base,
+            {
+                "method": "本地语音转写",
+                "info": {"seconds": 5},
+                "rows": [[0, 5, "文字"]],
+            },
+        )
+        read.save(
+            base.with_suffix(".scenes"),
+            {
+                "version": 1,
+                "source": [123, 456],
+                "events": [[0, "起始画面"]],
+                "samples": 10,
+            },
+        )
+        with patch.object(read, "acquire", side_effect=AssertionError()):
+            self.assertIn("起始画面", self.cli(url, "--timeline"))
 
     def test_runtime_on_data_drive(self):
         import settings

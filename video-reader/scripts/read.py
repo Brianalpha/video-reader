@@ -576,6 +576,16 @@ def main():
     start = time.monotonic()
     p = argparse.ArgumentParser()
     p.add_argument("input", nargs="?")
+    p.add_argument(
+        "--timeline",
+        action="store_true",
+        help="按需扫描全片，合并口播、画面变化和已缓存的视觉证据",
+    )
+    p.add_argument(
+        "--remember-frame", type=Path, help="为 --review 原帧记录已核实的视觉描述"
+    )
+    p.add_argument("--agent", help="视觉描述来源")
+    p.add_argument("--note", help="实际看图所得描述，最多 600 字")
     p.add_argument("--stream", action="store_true", help="转写时逐段返回全文")
     p.add_argument("--limit", type=int, help="仅显式指定时节选")
     p.add_argument("--part", type=int, nargs=2, help="分段读取全文，页号和每页行数")
@@ -608,6 +618,45 @@ def main():
     p.add_argument("--purge", action="store_true")
     args = p.parse_args()
     args.policy = "asr" if args.asr else args.language
+    if (
+        args.timeline
+        or args.remember_frame
+        or args.agent is not None
+        or args.note is not None
+    ):
+        if any(
+            (
+                args.quick,
+                args.stream,
+                args.limit is not None,
+                args.at,
+                args.phrase,
+                args.around is not None,
+                args.dense,
+                args.ocr,
+                args.review,
+                args.frames,
+                args.export,
+                args.no_cache,
+                args.status,
+                args.sweep,
+                args.purge,
+            )
+        ):
+            p.error("时间线和视觉描述请单独调用，需启用缓存")
+        if args.timeline:
+            if args.remember_frame or args.agent is not None or args.note is not None:
+                p.error("写入视觉描述后另行查询时间线")
+        elif (
+            not args.remember_frame
+            or not args.agent
+            or not args.note
+            or args.refresh
+            or args.find
+            or args.part
+            or args.window
+        ):
+            p.error("请单独使用 --remember-frame 原帧 --agent 来源 --note 描述")
     if args.export and args.export.exists():
         p.error("导出文件已存在，请指定新文件")
     if args.dense and (not args.review or not (args.phrase or args.around is not None)):
@@ -727,12 +776,51 @@ def finish_refresh(args, files=()):
     return files
 
 
+def show_timeline(url, text_key, args):
+    from storyboard import cached_index, display, index_video
+
+    doc = load_transcript(text_key, args.policy)
+    if not doc or doc.get("sampled"):
+        normal = copy(args)
+        normal.timeline = False
+        normal.window = normal.find = normal.part = None
+        with job() as stage:
+            doc, _ = perform(url, stage, normal)
+        args.video_source = getattr(normal, "video_source", None)
+        if doc.get("incomplete") and getattr(args, "destination", None):
+            raise RuntimeError("刷新结果不完整，已保留原缓存")
+        if not doc.get("incomplete") and not doc["info"].get("caption_note"):
+            doc["policy"] = args.policy
+            remember(text_key, doc)
+    if "://" in url:
+        media = pick(args.base, True)
+        path = media[0] if media else None
+    else:
+        path = Path(url)
+    index = cached_index(args.base, path)
+    hit = index is not None
+    if not hit:
+        with job() as stage:
+            info, _, path, kind, _ = acquire(url, stage, args, True)
+            if not path or kind == "audio":
+                raise ValueError("没有可供扫描的视频画面")
+            index = index_video(args.base, path, info["seconds"])
+    finish_refresh(args)
+    display(getattr(args, "destination", args.base), doc, index, hit, args)
+
+
 def run(url, args, start):
     text_key = (
         args.base
         if args.policy == "auto"
         else args.base.with_suffix(f".{args.policy}.json")
     )
+    if args.remember_frame:
+        from storyboard import remember_frame
+
+        return remember_frame(args.base, args.remember_frame, args.agent, args.note)
+    if args.timeline:
+        return show_timeline(url, text_key, args)
     if args.phrase:
         transcript = load_transcript(text_key, args.policy)
         if not transcript or transcript.get("sampled") or args.refresh:
