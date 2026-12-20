@@ -1,6 +1,6 @@
 # Video Reader · 视频速读
 
-让 Codex 从视频链接或本地文件中提取带时间戳的文字，按需核对画面。适合总结讲解、讨论观点、查找原话、核实屏幕上的命令或图表。
+让 Codex、OpenCode 等 Agent 从视频链接或本地文件中提取带时间戳的文字，按需核对画面。适合总结讲解、讨论观点、查找原话、核实屏幕上的命令或图表。
 
 **Agent 先读 [SKILL.md](video-reader/SKILL.md)。** 已安装时直接使用下面的命令。首次使用或缺少运行环境时，见[安装与自检](#安装与自检)。
 
@@ -40,7 +40,7 @@ $video = 'D:\Videos\demo.mp4'
 & $py -B -X utf8 $read $video --review auto --around 90
 ~~~
 
-如果输出标有“需看原帧”，用 `view_image` 打开返回的图片。画面与口播可能不同步，必要时核对相邻时刻。更多选项见 [SKILL.md](video-reader/SKILL.md) 或运行 `& $py -B -X utf8 $read --help`。
+如果输出标有“需看原帧”，用宿主的图片工具打开返回的图片（Codex 用 `view_image`，OpenCode 用支持图片的 `read`）。画面与口播可能不同步，必要时核对相邻时刻。更多选项见 [SKILL.md](video-reader/SKILL.md) 或运行 `& $py -B -X utf8 $read --help`。
 
 ## 如何回答用户
 
@@ -65,7 +65,15 @@ git clone https://github.com/Brianalpha/video-reader.git D:\CodexVideoReader
 & 'D:\CodexVideoReader\video-reader\scripts\setup.ps1'
 ~~~
 
-安装后，向 Codex 发送 `$video-reader` 和视频链接即可。已有安装可单独运行离线测试。
+### 在不同 Agent 中使用
+
+Codex 和 OpenCode 共用 `~/.agents/skills/video-reader` 入口，无需重复安装。更新后如果会话仍显示旧指令，请新建会话或重新加载技能。其他支持 Agent Skills 的宿主可将技能目录注册到其搜索路径。当前安装仍面向 Windows，宿主需要能运行 PowerShell 7 并访问本机 D 盘。
+
+- **Codex** 中发送 `$video-reader` 和视频链接。保留 `agents/openai.yaml` 供 Codex 展示和调用。
+- **OpenCode** 中选择支持图片输入的模型，发送“用 video-reader 读完整个视频，并核对第 5 秒的画面”，附上视频路径或链接。允许执行本地脚本和读取相关缓存图片。若终端默认使用其他 shell，显式调用 `pwsh.exe`。
+- **核对结果**时，检查是否执行了 `--stream` 并读到末尾。需要看图时，检查是否执行了 `--review layout --at 5` 并把返回的图片实际传给模型。只显示文件路径不能证明模型已看图。
+
+不同宿主可用相同输入和选项复用本地缓存，对话上下文各自独立。已有安装可单独运行离线测试。
 
 ~~~powershell
 & 'D:\CodexVideoReader\venv\Scripts\python.exe' -B -X utf8 'D:\CodexVideoReader\video-reader\scripts\test_reader.py'
